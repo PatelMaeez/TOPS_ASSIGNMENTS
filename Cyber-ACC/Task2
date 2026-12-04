@@ -1,0 +1,91 @@
+1. <p>Build a Zero Trust test bed for a fictional bank branch: restore a clean snapshot of your Ubuntu VM and name it 'bank_zt_server' on the internal network 'bank_lan' as 192.168.70.10/24, start SSH, and serve a folder 'bank_portal' with `python3 -m http.server 8080`. Add 192.168.70.20/24 (teller_pc), 192.168.70.30/24 (manager_pc) and 192.168.70.77/24 (unknown_pc) to your Kali VM with `ip addr add`. Save an Nmap scan of ports 22 and 8080 as 'zt_before.txt'. Hint: Find the adapter name with `ip -br addr`.</p>
+=>VBoxManage snapshot lab_server01 restore clean_base
+VBoxManage clonevm lab_server01 --name bank_zt_server --register
+VBoxManage modifyvm bank_zt_server --nic3 intnet --intnet3 bank_lan
+VBoxManage startvm bank_zt_server
+
+Inside bank_zt_server:
+
+ip -br addr                       # identify the new adapter, e.g. enp0s9
+sudo ip addr add 192.168.70.10/24 dev enp0s9
+sudo ip link set enp0s9 up
+
+sudo systemctl enable --now ssh
+
+sudo mkdir -p /srv/bank_portal
+cd /srv/bank_portal && python3 -m http.server 8080 --directory /srv/bank_portal &
+
+On Kali (attach it to bank_lan as well, e.g. VBoxManage modifyvm kali_attacker --nic2 intnet --intnet2 bank_lan), then inside Kali:
+
+ip -br addr                        # identify adapter, e.g. eth1
+sudo ip addr add 192.168.70.20/24 dev eth1   # teller_pc
+sudo ip addr add 192.168.70.30/24 dev eth1   # manager_pc
+sudo ip addr add 192.168.70.77/24 dev eth1   # unknown_pc
+
+Scan before any policy exists:
+
+nmap -p 22,8080 192.168.70.10 > zt_before.txt
+cat zt_before.txt
+
+2. <p>Write 'zt_policy.csv' with the columns identity, source_ip, port and decision, and exactly four rows: teller_pc to 8080 allow, manager_pc to 8080 allow, manager_pc to 22 allow, teller_pc to 22 deny. Enforce it on 'bank_zt_server' with `ufw`: default deny incoming and one allow rule per allow row. Hint: Allow SSH before you run `sudo ufw enable`, and check order with `sudo ufw status numbered`. Constraint: No rule may allow from any source.</p>
+=>zt_policy.csv:
+
+identity,source_ip,port,decision
+teller_pc,192.168.70.20,8080,allow
+manager_pc,192.168.70.30,8080,allow
+manager_pc,192.168.70.30,22,allow
+teller_pc,192.168.70.20,22,deny
+
+On bank_zt_server:
+
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+# Allow SSH first so you don't lock yourself out before enabling
+sudo ufw allow from 192.168.70.30 to any port 22 proto tcp
+
+sudo ufw allow from 192.168.70.20 to any port 8080 proto tcp
+sudo ufw allow from 192.168.70.30 to any port 8080 proto tcp
+
+sudo ufw enable
+sudo ufw status numbered
+
+3. <p>Create users 'teller1' and 'manager1' with password Tops@Lab123 on 'bank_zt_server' and configure SSH so that only 'manager1' may log in, using an `AllowUsers` line in a drop-in file under /etc/ssh/sshd_config.d/. Reload SSH and prove that 'manager1' logs in from Kali with `ssh -b 192.168.70.30` while 'teller1' is refused even with the right password. Hint: Run `sudo sshd -t` before reloading to catch typos.</p>
+=>sudo useradd -m teller1
+sudo useradd -m manager1
+echo "teller1:Tops@Lab123" | sudo chpasswd
+echo "manager1:Tops@Lab123" | sudo chpasswd
+
+sudo mkdir -p /etc/ssh/sshd_config.d
+echo "AllowUsers manager1" | sudo tee /etc/ssh/sshd_config.d/99-allowusers.conf
+
+sudo sshd -t                      # validate syntax before reloading
+sudo systemctl reload ssh
+
+From Kali:
+
+ssh -b 192.168.70.30 manager1@192.168.70.10     # should succeed
+ssh -b 192.168.70.30 teller1@192.168.70.10      # should be refused even with correct password
+
+
+
+4. <p>Finish by verifying the policy from Kali with `nc -zv -w 3 -s <source_ip> 192.168.70.10 <port>` for every row of 'zt_policy.csv' and for unknown_pc on both ports; every allow must connect and every deny and unknown test must fail. Save the results, 'zt_policy.csv' and `sudo ufw status numbered` in 'zt_proof.txt', and submit it with 'zt_before.txt'.</p>
+=>{
+  echo "=== teller_pc (192.168.70.20) -> 8080 : expect SUCCESS ==="
+  nc -zv -w 3 -s 192.168.70.20 192.168.70.10 8080
+
+  echo "=== manager_pc (192.168.70.30) -> 8080 : expect SUCCESS ==="
+  nc -zv -w 3 -s 192.168.70.30 192.168.70.10 8080
+
+  echo "=== manager_pc (192.168.70.30) -> 22 : expect SUCCESS ==="
+  nc -zv -w 3 -s 192.168.70.30 192.168.70.10 22
+
+  echo "=== teller_pc (192.168.70.20) -> 22 : expect FAIL ==="
+  nc -zv -w 3 -s 192.168.70.20 192.168.70.10 22
+
+  echo "=== unknown_pc (192.168.70.77) -> 8080 : expect FAIL ==="
+  nc -zv -w 3 -s 192.168.70.77 192.168.70.10 8080
+
+  echo "=== unknown_pc (192.168.70.77) -> 22 : expect FAIL ==="
+  nc -zv -w 3 -s 192.168.70.77 192.168.70.10 22
+} > zt_proof_tests.tx
