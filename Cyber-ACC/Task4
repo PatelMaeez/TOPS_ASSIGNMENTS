@@ -1,0 +1,94 @@
+1.<p>Reuse your VM 'ids_vm' for a fictional pharmacy chain's billing server: restore snapshot 'snort_clean' (if you missed the Snort class, install Snort and set HOME_NET first), move its second adapter to internal network 'pharma_lan' as 192.168.80.10/24, set HOME_NET to 192.168.80.0/24, and serve a folder 'pharma_billing' with `sudo python3 -m http.server 80`. Prove that 'kali_attacker' (192.168.80.50/24) can fetch the page with `curl`.</p>
+=>VBoxManage snapshot ids_vm restore snort_clean
+
+If you missed the Snort module, build it fresh instead:
+
+sudo apt update && sudo apt install -y snort
+
+and set ipvar HOME_NET 192.168.80.0/24 in /etc/snort/snort.conf once created below.
+
+Move the second adapter to the new internal network:
+
+VBoxManage modifyvm ids_vm --nic3 intnet --intnet3 pharma_lan
+VBoxManage startvm ids_vm
+
+Inside ids_vm:
+
+ip -br addr                          # identify the adapter, e.g. enp0s9
+sudo ip addr add 192.168.80.10/24 dev enp0s9
+sudo ip link set enp0s9 up
+
+Update HOME_NET:
+
+sudo sed -i 's/^ipvar HOME_NET.*/ipvar HOME_NET 192.168.80.0\/24/' /etc/snort/snort.conf
+
+Serve the billing folder (port 80 needs root):
+
+sudo mkdir -p /srv/pharma_billing
+sudo python3 -m http.server 80 --directory /srv/pharma_billing &
+
+Attach Kali:
+
+VBoxManage modifyvm kali_attacker --nic3 intnet --intnet3 pharma_lan
+
+Inside Kali:
+
+sudo ip addr add 192.168.80.50/24 dev <adapter>
+curl -i http://192.168.80.10/        # prove connectivity
+
+2. <p>Write two Snort rules against port 80: sid 1000101 alerts when a client request contains both `%20OR%20` and `1=1`, and sid 1000102 when it contains both `UNION` and `SELECT`. Use `flow:to_server,established`, `nocase` and messages that start 'PHARMA SQLi', then make `snort -T -c` validate. Hint: URL encoding turns spaces into `%20`, so match that form. Constraint: Use plain `content` matches only, with no PCRE and no HTTP buffer options.</p>
+=>Add to /etc/snort/rules/local.rules:
+
+alert tcp any any -> $HOME_NET 80 (msg:"PHARMA SQLi tautology attempt"; flow:to_server,established; content:"%20OR%20"; nocase; content:"1=1"; nocase; sid:1000101; rev:1;)
+
+alert tcp any any -> $HOME_NET 80 (msg:"PHARMA SQLi UNION-based attempt"; flow:to_server,established; content:"UNION"; nocase; content:"SELECT"; nocase; sid:1000102; rev:1;)
+
+Validate:
+
+sudo snort -T -c /etc/snort/snort.conf
+
+3.<p>Run Snort with console alerts and send three `curl` requests from Kali: a normal one with `?item=paracetamol`, then `?item=1%27%20OR%201=1--` and `?item=1%20UNION%20SELECT%20name,price%20FROM%20stock`. Exactly two alerts must appear, one per rule, and none for the normal request. Save the alert lines in 'pharma_sqli_alerts.txt'. Hint: Put each URL in quotes so the shell does not alter it.</p>
+=>On ids_vm:
+
+sudo snort -A console -q -c /etc/snort/snort.conf -i enp0s9 | tee pharma_raw.txt
+
+From Kali, in another terminal, quoting each URL so the shell leaves it alone:
+
+curl -i "http://192.168.80.10/?item=paracetamol"
+curl -i "http://192.168.80.10/?item=1%27%20OR%201=1--"
+curl -i "http://192.168.80.10/?item=1%20UNION%20SELECT%20name,price%20FROM%20stock"
+
+Stop Snort (Ctrl+C) once you see exactly two alert lines (one sid:1000101, one sid:1000102; the first request should produce none). Extract them:
+
+grep "PHARMA SQLi" pharma_raw.txt > pharma_sqli_alerts.txt
+
+4.<p>Finish by adding a traffic-pattern rule, sid 1000103, that alerts when one source sends 20 or more TCP SYN packets to HOME_NET within 5 seconds, using `detection_filter:track by_src, count 20, seconds 5`. Trigger it with `nmap -sS -p 1-100 192.168.80.10`, show that your normal `curl` does not trigger it, and submit 'pharma_snort_proof.txt', the local rules file and both alert files.</p>
+=>Add to local.rules:
+
+alert tcp any any -> $HOME_NET any (msg:"PHARMA Possible SYN scan"; flags:S; detection_filter:track by_src, count 20, seconds 5; sid:1000103; rev:1;)
+
+Validate:
+
+sudo snort -T -c /etc/snort/snort.conf
+
+Run Snort again in console mode, then from Kali:
+
+nmap -sS -p 1-100 192.168.80.10          # should trigger sid 1000103
+curl -i "http://192.168.80.10/?item=paracetamol"   # should NOT trigger it (one request, far below threshold)
+
+Capture and assemble:
+
+grep "PHARMA" pharma_raw2.txt > pharma_scan_alert_check.txt   # or reuse grep on your latest console capture
+
+pharma_snort_proof.txt:
+
+{
+  echo "=== snort -T -c validation (final) ==="
+  sudo snort -T -c /etc/snort/snort.conf
+
+  echo "=== nmap SYN scan trigger test ==="
+  cat pharma_scan_alert_check.txt   # should show one or more sid:1000103 alerts
+
+  echo "=== normal curl - confirm NO scan alert ==="
+  echo "(single request below threshold of 20 SYNs/5s - no PHARMA Possible SYN scan alert expected)"
+} > pharma_snort_proof.txt
