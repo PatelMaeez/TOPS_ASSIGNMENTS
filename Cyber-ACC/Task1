@@ -1,0 +1,90 @@
+1. <p>Build a Snort sensor for a fictional CA firm: clone your Ubuntu VM from the virtualization module as 'ids_vm', add a second adapter on the VirtualBox internal network 'ca_lan' with 192.168.60.10/24, install Snort from the Ubuntu repository and set HOME_NET to 192.168.60.0/24. Make `snort -T -c` with your config file end in a successful validation and save that output in 'snort_lab_proof.txt'. Hint: Find the adapter name with `ip -br addr`; the Snort package asks for it during install.</p>
+=>VBoxManage clonevm lab_server01 --name ids_vm --register
+
+# Add an internal-network adapter "ca_lan"
+VBoxManage modifyvm ids_vm --nic3 intnet --intnet3 ca_lan
+
+VBoxManage startvm ids_vm
+
+Inside ids_vm:
+
+ip -br addr            # identify the new adapter name, e.g. enp0s9
+
+Set its static IP (edit netplan, e.g. /etc/netplan/01-netcfg.yaml, or):
+
+sudo ip addr add 192.168.60.10/24 dev enp0s9
+sudo ip link set enp0s9 up
+
+Install Snort:
+
+sudo apt update
+sudo apt install -y snort
+
+During install, when prompted for the interface, enter the adapter name (e.g. enp0s9); when prompted for the network range, enter 192.168.60.0/24.
+
+Set HOME_NET explicitly in /etc/snort/snort.conf:
+
+ipvar HOME_NET 192.168.60.0/24
+
+Validate and save proof:
+
+sudo snort -T -c /etc/snort/snort.conf > snort_lab_proof.txt 2>&1
+tail -20 snort_lab_proof.txt   # should end with "Snort successfully validated the configuration"
+
+2. <p>Write two custom rules in the local rules file that your Snort configuration includes: one alert for ICMP echo requests to HOME_NET with sid 1000001 and one for TCP SYN packets to port 22 with sid 1000002, each with a message starting 'CAFIRM'. Make `snort -T -c` validate again. Hint: Local rule IDs start at 1000001, and the ICMP echo request type is `itype:8`. Constraint: Do not edit the default or community rule files.</p>
+=>Confirm the local rules file is included (default Ubuntu Snort usually already has this line in snort.conf):
+
+include $RULE_PATH/local.rules
+
+Edit /etc/snort/rules/local.rules and add:
+
+alert icmp any any -> $HOME_NET any (msg:"CAFIRM ICMP echo request detected"; itype:8; sid:1000001; rev:1;)
+alert tcp any any -> $HOME_NET 22 (msg:"CAFIRM SSH SYN packet detected"; flags:S; sid:1000002; rev:1;)
+
+Re-validate (append to the same proof file):
+
+sudo snort -T -c /etc/snort/snort.conf >> snort_lab_proof.txt 2>&1
+
+3. <p>Boot your Kali VM as 'kali_attacker' with 192.168.60.50/24 on 'ca_lan' and run Snort on 'ids_vm' in IDS mode on its 'ca_lan' interface with alerts printed to the console. Send three pings and one `nmap -p 22 192.168.60.10` from Kali so that both rules fire, and save the alert lines in 'ca_snort_alerts.txt'. Hint: Check `snort --help` for the alert-mode and interface options of your Snort version.</p>
+=>VBoxManage modifyvm kali_attacker --nic1 intnet --intnet1 ca_lan
+
+Inside Kali, set static IP:
+
+sudo ip addr add 192.168.60.50/24 dev eth0
+
+On ids_vm, start Snort in IDS mode on the ca_lan interface with console alerts:
+
+sudo snort -A console -q -c /etc/snort/snort.conf -i enp0s9 | tee ca_snort_alerts_raw.txt
+
+(-A console prints alerts to screen; -i names the interface; check snort --help if your version uses -A full or a different flag name — behavior varies slightly by packaged version.)
+
+From Kali, in another terminal:
+
+ping -c 3 192.168.60.10
+nmap -p 22 192.168.60.10
+
+Back on ids_vm, stop Snort (Ctrl+C) once both alerts appear, then extract just the alert lines:
+
+grep "CAFIRM" ca_snort_alerts_raw.txt > ca_snort_alerts.txt
+
+4. <p>Finish by proving the sensor reports only what its rules describe: from Kali run `nmap -p 80 192.168.60.10` and one more ping, and show that port 80 raises no alert while the ping does. Then take a VirtualBox snapshot of 'ids_vm' named 'snort_clean'. Add the commands and output to 'snort_lab_proof.txt' and submit it with your local rules file, 'ca_snort_alerts.txt' and your Snort config file.</p>
+=>nmap -p 80 192.168.60.10
+ping -c 3 192.168.60.10
+
+On ids_vm, run Snort again the same way, confirm:
+
+the port-80 scan produces no CAFIRM alert (no rule matches it — that's the correct, expected outcome, not a failure),
+the ping does still trigger the ICMP rule.
+
+Append this run's commands/output to snort_lab_proof.txt:
+
+{
+  echo "=== Negative test: nmap -p 80 (expect no CAFIRM alert) ==="
+  echo "=== Positive test: ping (expect CAFIRM ICMP alert) ==="
+  cat ca_snort_alerts_raw.txt   # or re-run snort -A console for this test and redirect here
+} >> snort_lab_proof.txt
+
+Snapshot:
+
+VBoxManage controlvm ids_vm poweroff
+VBoxManage snapshot ids_vm take snort_clean
