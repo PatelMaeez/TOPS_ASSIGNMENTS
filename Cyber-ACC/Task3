@@ -1,0 +1,91 @@
+1. <p>Build a VLAN-segmented lab for a fictional multi-specialty hospital: restore a clean Ubuntu VM as 'hosp_fw' and your Kali VM as 'hosp_host', put both on the internal network 'hosp_trunk', and create 802.1Q subinterfaces for VLAN 10 OPD (192.168.10.0/24), VLAN 20 LAB (192.168.20.0/24) and VLAN 30 VISITOR (192.168.30.0/24), with 'hosp_fw' as .1 and 'hosp_host' as .50 in each. Each VLAN gateway must answer ping. Hint: `sudo modprobe 8021q`, then `sudo ip link add link <if> name <if>.10 type vlan id 10`. Constraint: Put no IP address on the untagged base interface.</p>
+=>VBoxManage snapshot lab_server01 restore clean_base
+VBoxManage clonevm lab_server01 --name hosp_fw --register
+VBoxManage modifyvm hosp_fw --nic3 intnet --intnet3 hosp_trunk
+VBoxManage modifyvm kali_attacker --name hosp_host --nic2 intnet --intnet2 hosp_trunk
+
+VBoxManage startvm hosp_fw
+VBoxManage startvm hosp_host
+
+On both hosp_fw and hosp_host:
+
+ip -br addr                 # identify the trunk adapter, e.g. enp0s9
+sudo modprobe 8021q
+sudo ip link set enp0s9 up  # bring the base interface up, but give it NO IP (constraint)
+
+Create the three tagged subinterfaces, same pattern on both VMs:
+
+sudo ip link add link enp0s9 name enp0s9.10 type vlan id 10
+sudo ip link add link enp0s9 name enp0s9.20 type vlan id 20
+sudo ip link add link enp0s9 name enp0s9.30 type vlan id 30
+
+sudo ip link set enp0s9.10 up
+sudo ip link set enp0s9.20 up
+sudo ip link set enp0s9.30 up
+
+On hosp_fw (gateway = .1 in each VLAN):
+
+sudo ip addr add 192.168.10.1/24 dev enp0s9.10
+sudo ip addr add 192.168.20.1/24 dev enp0s9.20
+sudo ip addr add 192.168.30.1/24 dev enp0s9.30
+
+On hosp_host (.50 in each VLAN):
+
+sudo ip addr add 192.168.10.50/24 dev enp0s9.10
+sudo ip addr add 192.168.20.50/24 dev enp0s9.20
+sudo ip addr add 192.168.30.50/24 dev enp0s9.30
+
+Verify each gateway answers:
+
+ping -c 3 192.168.10.1
+ping -c 3 192.168.20.1
+ping -c 3 192.168.30.1
+
+2. <p>Run SSH and serve a folder 'records' on 'hosp_fw' with `python3 -m http.server 8080`, then enable `ufw` with default deny incoming and per-VLAN rules written as `ufw allow in on <vlan-interface> ...`: OPD may reach port 8080 only, LAB may reach ports 8080 and 22, VISITOR may reach nothing. Hint: `sudo ufw status verbose` shows the interface each rule is bound to. Constraint: Every allow rule must name an interface.</p>
+=>On hosp_fw:
+
+sudo systemctl enable --now ssh
+
+sudo mkdir -p /srv/records
+cd /srv/records && python3 -m http.server 8080 --directory /srv/records &
+
+Configure ufw:
+
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+# OPD (VLAN 10): port 8080 only
+sudo ufw allow in on enp0s9.10 to any port 8080 proto tcp
+
+# LAB (VLAN 20): port 8080 and 22
+sudo ufw allow in on enp0s9.20 to any port 8080 proto tcp
+sudo ufw allow in on enp0s9.20 to any port 22 proto tcp
+
+# VISITOR (VLAN 30): no rules added at all -> covered by default deny
+
+sudo ufw enable
+sudo ufw status verbose
+
+3. <p>Finish by running `nmap -p 22,8080` from 'hosp_host' against 192.168.10.1, 192.168.20.1 and 192.168.30.1 and proving this pattern: 8080 open on the first two only, 22 open on 192.168.20.1 only, and both ports filtered on 192.168.30.1. Save the three scans, `ip -d link show` for each VLAN subinterface and `sudo ufw status verbose` in 'hospital_vlan_proof.txt', and submit it.</p>
+=>{
+  echo "=== OPD gateway (192.168.10.1): expect 8080 open, 22 closed/filtered ==="
+  nmap -p 22,8080 192.168.10.1
+
+  echo "=== LAB gateway (192.168.20.1): expect 8080 AND 22 open ==="
+  nmap -p 22,8080 192.168.20.1
+
+  echo "=== VISITOR gateway (192.168.30.1): expect both filtered ==="
+  nmap -p 22,8080 192.168.30.1
+} > hospital_vlan_proof.txt
+
+Append the interface and firewall state (run these on the respective machines, pasting output in):
+
+{
+  echo "=== ip -d link show (VLAN subinterfaces on hosp_fw) ==="
+  ip -d link show enp0s9.10
+  ip -d link show enp0s9.20
+  ip -d link show enp0s9.30
+
+  echo "=== ufw status verbose ==="
+  sudo ufw status verbose
+} >> hospital_vlan_proof.txt
